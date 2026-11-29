@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"flash-booking-engine/application_2/domain"
+	"flash-booking-engine/distributed_7/outbox"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -110,6 +111,20 @@ func (r *BookingRepository) HoldSeat(ctx context.Context, booking *domain.Bookin
 			return ErrDuplicateActive
 		}
 		return fmt.Errorf("insert booking seat: %w", err)
+	}
+
+	// TRANSACTIONAL OUTBOX: Insert BookingHeld domain event in the same ACID transaction (ADR-10)
+	outboxPayload := map[string]interface{}{
+		"booking_id":  booking.BookingID,
+		"user_id":     booking.UserID,
+		"event_id":    booking.EventID,
+		"seat_id":     seatID,
+		"status":      booking.Status,
+		"price_cents": priceCents,
+		"expires_at":  booking.ExpiresAt,
+	}
+	if err := outbox.Store(ctx, tx, "BOOKING", booking.BookingID, "BookingHeld", outboxPayload); err != nil {
+		return fmt.Errorf("store outbox event: %w", err)
 	}
 
 	return tx.Commit(ctx)

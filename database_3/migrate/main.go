@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"flash-booking-engine/database_3"
@@ -55,6 +56,8 @@ func main() {
 		"idempotency_keys.sql",
 		"payments.sql",
 		"refunds.sql",
+		"outbox_events.sql",
+		"inbox_events.sql",
 	}
 
 	schemaDir := filepath.Join("database_3", "schemas")
@@ -71,6 +74,11 @@ func main() {
 		_, err = pool.Exec(execCtx, string(content))
 		execCancel()
 		if err != nil {
+			// If relation already exists, print notice and continue idempotently
+			if strings.Contains(err.Error(), "already exists") {
+				fmt.Println("EXISTS (Skipping)")
+				continue
+			}
 			log.Fatalf("\nError applying %s: %v", file, err)
 		}
 		fmt.Println("OK")

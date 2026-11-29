@@ -96,3 +96,16 @@ func (m *IdempotencyManager) Complete(ctx context.Context, userID, key string, r
 	}
 	return nil
 }
+
+func (m *IdempotencyManager) Fail(ctx context.Context, userID, key string, responseCode int, responseBody string) error {
+	updateQuery := `
+		UPDATE idempotency_keys 
+		SET status = 'FAILED', response_code = $1, response_body = $2 
+		WHERE user_id = $3 AND idempotency_key = $4;`
+
+	_, err := m.pool.Exec(ctx, updateQuery, responseCode, responseBody, userID, key)
+	if err != nil {
+		return fmt.Errorf("fail idempotency record: %w", err)
+	}
+	return nil
+}

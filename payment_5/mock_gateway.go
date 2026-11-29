@@ -10,21 +10,22 @@ import (
 type MockGatewayMode string
 
 const (
-	ModeSuccess MockGatewayMode = "SUCCESS"
-	ModeFailure MockGatewayMode = "FAILURE"
-	ModeTimeout MockGatewayMode = "TIMEOUT"
+	ModeSuccess             MockGatewayMode = "SUCCESS"
+	ModeFailure             MockGatewayMode = "FAILURE"
+	ModeTimeout             MockGatewayMode = "TIMEOUT"
+	ModeSuccessResponseLost MockGatewayMode = "SUCCESS_RESPONSE_LOST"
 )
 
 type MockGateway struct {
 	mu           sync.Mutex
 	mode         MockGatewayMode
-	transactions map[string]string
+	transactions map[string]*GatewayTransaction // Keyed strictly by MerchantReference
 }
 
 func NewMockGateway(mode MockGatewayMode) *MockGateway {
 	return &MockGateway{
 		mode:         mode,
-		transactions: make(map[string]string),
+		transactions: make(map[string]*GatewayTransaction),
 	}
 }
 
@@ -35,42 +36,103 @@ func (m *MockGateway) SetMode(mode MockGatewayMode) {
 }
 
 func (m *MockGateway) Charge(ctx context.Context, req ChargeRequest) (*ChargeResponse, error) {
-	m.mu.Lock()
-	mode := m.mode
-	m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	switch mode {
-	case ModeTimeout:
-		select {
-		case <-time.After(2 * time.Second):
-			return nil, ErrGatewayTimeout
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	if req.MerchantReference == "" {
+		return nil, ErrMissingMerchantReference
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// 1. Idempotency Check: if reference exists, validate identical payload
+	if existing, exists := m.transactions[req.MerchantReference]; exists {
+		if existing.AmountCents != req.AmountCents || existing.Currency != req.Currency || existing.BookingID != req.BookingID {
+			return nil, ErrIdempotencyConflict
 		}
-	case ModeFailure:
-		return nil, ErrPaymentFailed
-	case ModeSuccess:
-		fallthrough
-	default:
+
+		if existing.Status == "SUCCESS" {
+			return &ChargeResponse{
+				GatewayTransactionID: existing.GatewayTransactionID,
+				Status:               existing.Status,
+				ProcessedAt:          existing.ProcessedAt,
+			}, nil
+		}
+		if existing.Status == "FAILED" {
+			return nil, ErrPaymentFailed
+		}
+	}
+
+	switch m.mode {
+	case ModeSuccessResponseLost:
+		// Succeeded on gateway ledger, but connection drops before response reaches API
 		txID := fmt.Sprintf("gtx_%d", time.Now().UnixNano())
-		m.mu.Lock()
-		m.transactions[txID] = "SUCCESS"
-		m.mu.Unlock()
+		tx := &GatewayTransaction{
+			MerchantReference:    req.MerchantReference,
+			BookingID:            req.BookingID,
+			GatewayTransactionID: txID,
+			AmountCents:          req.AmountCents,
+			Currency:             req.Currency,
+			Status:               "SUCCESS",
+			ProcessedAt:          time.Now(),
+		}
+		m.transactions[req.MerchantReference] = tx
+
+		// Return timeout regardless of context cancellation
+		return nil, ErrGatewayTimeout
+
+	case ModeTimeout:
+		// Gateway timed out with NO transaction recorded
+		return nil, ErrGatewayTimeout
+
+	case ModeFailure:
+		txID := fmt.Sprintf("gtx_%d", time.Now().UnixNano())
+		m.transactions[req.MerchantReference] = &GatewayTransaction{
+			MerchantReference:    req.MerchantReference,
+			BookingID:            req.BookingID,
+			GatewayTransactionID: txID,
+			AmountCents:          req.AmountCents,
+			Currency:             req.Currency,
+			Status:               "FAILED",
+			ProcessedAt:          time.Now(),
+		}
+		return nil, ErrPaymentFailed
+
+	case ModeSuccess:
+		txID := fmt.Sprintf("gtx_%d", time.Now().UnixNano())
+		tx := &GatewayTransaction{
+			MerchantReference:    req.MerchantReference,
+			BookingID:            req.BookingID,
+			GatewayTransactionID: txID,
+			AmountCents:          req.AmountCents,
+			Currency:             req.Currency,
+			Status:               "SUCCESS",
+			ProcessedAt:          time.Now(),
+		}
+		m.transactions[req.MerchantReference] = tx
 
 		return &ChargeResponse{
 			GatewayTransactionID: txID,
 			Status:               "SUCCESS",
-			ProcessedAt:          time.Now(),
+			ProcessedAt:          tx.ProcessedAt,
 		}, nil
+
+	default:
+		return nil, ErrUnsupportedGatewayMode
 	}
 }
 
 func (m *MockGateway) Refund(ctx context.Context, req RefundRequest) (*RefundResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	refID := fmt.Sprintf("rfnd_%d", time.Now().UnixNano())
-	m.transactions[refID] = "REFUNDED"
 
 	return &RefundResponse{
 		GatewayRefundID: refID,
@@ -79,13 +141,24 @@ func (m *MockGateway) Refund(ctx context.Context, req RefundRequest) (*RefundRes
 	}, nil
 }
 
-func (m *MockGateway) Inquire(ctx context.Context, gatewayTransactionID string) (string, error) {
+func (m *MockGateway) Inquire(ctx context.Context, merchantReference string) (*GatewayTransaction, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if merchantReference == "" {
+		return nil, ErrMissingMerchantReference
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	status, exists := m.transactions[gatewayTransactionID]
+	tx, exists := m.transactions[merchantReference]
 	if !exists {
-		return "UNKNOWN", nil
+		return nil, nil // Nil indicates transaction was never recorded on gateway
 	}
-	return status, nil
+
+	// Defensive shallow copy: caller cannot mutate internal gateway map
+	txCopy := *tx
+	return &txCopy, nil
 }

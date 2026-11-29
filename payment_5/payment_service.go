@@ -3,11 +3,13 @@ package payment
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"flash-booking-engine/application_2/domain"
 	"flash-booking-engine/application_2/repository"
+	"flash-booking-engine/distributed_7/outbox"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -41,7 +43,7 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, req ChargeRequest) 
 	reqBytes, _ := json.Marshal(req)
 	reqHash := HashPayload(reqBytes)
 
-	// Check Idempotency Key first (ADR-06: return cached response if retried)
+	// 1. Check Idempotency Key first (ADR-06: return cached response if retried)
 	record, err := s.idempMgr.AcquireOrGet(ctx, req.UserID, req.IdempotencyKey, "/api/v1/payments/charge", reqHash, 24*time.Hour)
 	if err != nil {
 		return nil, err
@@ -53,20 +55,52 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, req ChargeRequest) 
 		}
 	}
 
+	// 2. Pre-generate deterministic payment ID & merchant reference
+	paymentID := uuid.NewString()
+	req.MerchantReference = paymentID
+
+	// 3. Pre-persist payment attempt in PostgreSQL as INITIATED before external call
+	// Committed immediately so it survives crashes and is visible to reconciliation
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO payments (payment_id, booking_id, amount_cents, currency, status, payment_method, created_at, updated_at) 
+		VALUES ($1, $2, $3, $4, 'INITIATED', $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`,
+		paymentID, req.BookingID, req.AmountCents, req.Currency, req.PaymentMethod,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("pre-persist payment attempt: %w", err)
+	}
+
+	// 4. Call external Payment Gateway
 	chargeResp, err := s.gateway.Charge(ctx, req)
 	if err != nil {
-		if err == ErrGatewayTimeout {
-			paymentID := fmt.Sprintf("pay-%d", time.Now().UnixNano())
+		if err == ErrGatewayTimeout || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			// Ambiguous outcome: mark IN_DOUBT so reconciliation worker can prioritize it
 			_, _ = s.pool.Exec(ctx, `
-				INSERT INTO payments (payment_id, booking_id, amount_cents, currency, status, payment_method, created_at, updated_at) 
-				VALUES ($1, $2, $3, $4, 'IN_DOUBT', $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`,
-				paymentID, req.BookingID, req.AmountCents, req.Currency, req.PaymentMethod,
-			)
+				UPDATE payments 
+				SET status = 'IN_DOUBT', updated_at = CURRENT_TIMESTAMP 
+				WHERE payment_id = $1;`, paymentID)
 			return nil, ErrGatewayTimeout
 		}
+
+		if errors.Is(err, ErrPaymentFailed) {
+			// Definitive decline by payment gateway
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE payments 
+				SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP 
+				WHERE payment_id = $1;`, paymentID)
+			_ = s.idempMgr.Fail(ctx, req.UserID, req.IdempotencyKey, 400, `{"error":"payment declined"}`)
+			return nil, ErrPaymentFailed
+		}
+
+		// Any other network/transport error is ambiguous
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE payments 
+			SET status = 'IN_DOUBT', updated_at = CURRENT_TIMESTAMP 
+			WHERE payment_id = $1;`, paymentID)
 		return nil, err
 	}
 
+	// 5. Success: Settle booking and payment atomically inside ACID transaction
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin payment settlement tx: %w", err)
@@ -78,14 +112,12 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, req ChargeRequest) 
 		return nil, fmt.Errorf("fetch booking for payment: %w", err)
 	}
 
-	paymentID := uuid.NewString()
-
 	if booking.Status != domain.StatusHeld || booking.IsExpiredAt(time.Now()) {
+		// Auto-refund branch: payment succeeded on gateway but booking hold expired
 		_, _ = tx.Exec(ctx, `
-			INSERT INTO payments (payment_id, booking_id, gateway_transaction_id, amount_cents, currency, status, payment_method, created_at, updated_at) 
-			VALUES ($1, $2, $3, $4, $5, 'SUCCESS', $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`,
-			paymentID, req.BookingID, chargeResp.GatewayTransactionID, req.AmountCents, req.Currency, req.PaymentMethod,
-		)
+			UPDATE payments 
+			SET status = 'SUCCESS', gateway_transaction_id = $2, updated_at = CURRENT_TIMESTAMP 
+			WHERE payment_id = $1;`, paymentID, chargeResp.GatewayTransactionID)
 
 		refundID := uuid.NewString()
 		_, _ = tx.Exec(ctx, `
@@ -143,12 +175,24 @@ func (s *PaymentService) ProcessPayment(ctx context.Context, req ChargeRequest) 
 	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO payments (payment_id, booking_id, gateway_transaction_id, amount_cents, currency, status, payment_method, created_at, updated_at) 
-		VALUES ($1, $2, $3, $4, $5, 'SUCCESS', $6, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);`,
-		paymentID, req.BookingID, chargeResp.GatewayTransactionID, req.AmountCents, req.Currency, req.PaymentMethod,
-	)
+		UPDATE payments 
+		SET status = 'SUCCESS', gateway_transaction_id = $2, updated_at = CURRENT_TIMESTAMP 
+		WHERE payment_id = $1;`, paymentID, chargeResp.GatewayTransactionID)
 	if err != nil {
-		return nil, fmt.Errorf("insert successful payment: %w", err)
+		return nil, fmt.Errorf("update successful payment: %w", err)
+	}
+
+	// TRANSACTIONAL OUTBOX: Insert PaymentConfirmed domain event in the same ACID commit (ADR-10)
+	outboxPayload := map[string]interface{}{
+		"payment_id":             paymentID,
+		"booking_id":             req.BookingID,
+		"gateway_transaction_id": chargeResp.GatewayTransactionID,
+		"amount_cents":           req.AmountCents,
+		"currency":               req.Currency,
+		"status":                 "CONFIRMED",
+	}
+	if err := outbox.Store(ctx, tx, "PAYMENT", req.BookingID, "PaymentConfirmed", outboxPayload); err != nil {
+		return nil, fmt.Errorf("store outbox payment event: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -10,6 +10,7 @@ import (
 	"flash-booking-engine/application_2/domain"
 	"flash-booking-engine/application_2/repository"
 	"flash-booking-engine/application_2/services"
+	"flash-booking-engine/metrics_8"
 )
 
 type BookingHandler struct {
@@ -49,8 +50,13 @@ func (h *BookingHandler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 func (h *BookingHandler) ReserveSeat(w http.ResponseWriter, r *http.Request) {
 	select {
 	case h.semaphore <- struct{}{}:
-		defer func() { <-h.semaphore }()
+		metrics.SemaphoreActiveSlots.WithLabelValues("ReserveSeat").Set(float64(len(h.semaphore)))
+		defer func() { 
+			<-h.semaphore 
+			metrics.SemaphoreActiveSlots.WithLabelValues("ReserveSeat").Set(float64(len(h.semaphore)))
+		}()
 	default:
+		metrics.SemaphoreRejectionsTotal.WithLabelValues("ReserveSeat").Inc()
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -79,7 +85,7 @@ func (h *BookingHandler) ReserveSeat(w http.ResponseWriter, r *http.Request) {
 	req.UserID = userClaims.UserID
 
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(4 * time.Second))
+	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 
 	booking, err := h.service.ReserveSeat(r.Context(), req.UserID, req.EventID, req.SeatID, req.PriceCents)
 	if err != nil {
